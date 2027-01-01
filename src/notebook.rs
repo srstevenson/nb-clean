@@ -1,11 +1,10 @@
 use std::{
-    collections::BTreeMap,
     fmt::{self, Display, Formatter},
     str,
 };
 
 use serde::Serialize;
-use serde_json::{Error, Serializer, Value, ser::PrettyFormatter, value::RawValue};
+use serde_json::{Error, Serializer, Value, ser::PrettyFormatter};
 
 use crate::cli::Options;
 
@@ -43,13 +42,14 @@ const TRANSIENT_METADATA: [&str; 3] = ["orig_nbformat", "orig_nbformat_minor", "
 impl Notebook {
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
         let json = str::from_utf8(bytes).map_err(|e| e.to_string())?;
-        // Unicode escapes can spell a private key, so these also need explicit object parsing.
-        let value = if json.contains("$serde_json::private::") || json.contains("\\u") {
-            let raw: &RawValue = serde_json::from_str(json).map_err(|e| e.to_string())?;
-            json_value(raw, 0)?
+        // The initial '$' can also be written as a Unicode escape.
+        let escaped = json.contains("\\u") && (json.contains('$') || json.contains("\\u0024"));
+        let value = if escaped || json.contains("$serde_json::private::Number") {
+            serde_json::from_str(&protect_keys(json)).map(restore_keys)
         } else {
-            serde_json::from_str(json).map_err(|e| e.to_string())?
-        };
+            serde_json::from_str(json)
+        }
+        .map_err(|e| e.to_string())?;
         validate(&value)?;
         Ok(Self(value))
     }
@@ -173,31 +173,46 @@ impl Notebook {
     }
 }
 
-// Parse objects explicitly so serde_json's private number key remains ordinary data.
-fn json_value(raw: &RawValue, depth: usize) -> Result<Value, String> {
-    if depth >= 128 {
-        return Err("JSON nesting limit exceeded".into());
+// serde_json interprets some object keys as internal type tags. Append a space
+// to every key before decoding so even escaped keys remain distinct from tags.
+fn protect_keys(json: &str) -> String {
+    let mut protected = String::with_capacity(json.len());
+    let mut start = 0;
+    let mut in_string = false;
+    let mut bytes = json.bytes().enumerate();
+    while let Some((i, byte)) = bytes.next() {
+        match byte {
+            b'\\' => {
+                bytes.next();
+            }
+            b'"' => {
+                in_string = !in_string;
+                if !in_string && json[i + 1..].trim_ascii_start().starts_with(':') {
+                    protected.push_str(&json[start..i]);
+                    protected.push(' ');
+                    start = i;
+                }
+            }
+            _ => {}
+        }
     }
-    let json = raw.get();
-    match json.as_bytes()[0] {
-        b'{' => {
-            let fields: BTreeMap<String, &RawValue> =
-                serde_json::from_str(json).map_err(|e| e.to_string())?;
+    protected.push_str(&json[start..]);
+    protected
+}
+
+fn restore_keys(value: Value) -> Value {
+    match value {
+        Value::Object(fields) => Value::Object(
             fields
                 .into_iter()
-                .map(|(key, raw)| Ok((key, json_value(raw, depth + 1)?)))
-                .collect::<Result<_, String>>()
-                .map(Value::Object)
-        }
-        b'[' => {
-            let items: Vec<&RawValue> = serde_json::from_str(json).map_err(|e| e.to_string())?;
-            items
-                .into_iter()
-                .map(|raw| json_value(raw, depth + 1))
-                .collect::<Result<_, _>>()
-                .map(Value::Array)
-        }
-        _ => serde_json::from_str(json).map_err(|e| e.to_string()),
+                .map(|(mut key, value)| {
+                    key.pop();
+                    (key, restore_keys(value))
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.into_iter().map(restore_keys).collect()),
+        other => other,
     }
 }
 
@@ -310,12 +325,29 @@ mod tests {
     }
 
     #[test]
+    fn protecting_keys_preserves_strings_and_distinct_keys() {
+        let input = br#"{
+            "nbformat":4, "nbformat_minor":5, "metadata":{}, "cells":[],
+            "extension":{
+                "\u0024serde_json::private::Number" : "123",
+                "$serde_json::private::Number ": 456,
+                "": ":text", "\"": "\":", "\\": "\\"
+            }
+        }"#;
+        let notebook = Notebook::parse(input).unwrap();
+        let extension = &notebook.0["extension"];
+        assert_eq!(extension["$serde_json::private::Number"], "123");
+        assert_eq!(extension["$serde_json::private::Number "], 456);
+        assert_eq!(extension[""], ":text");
+        assert_eq!(extension["\""], "\":");
+        assert_eq!(extension["\\"], "\\");
+    }
+
+    #[test]
     fn excessive_json_nesting_is_rejected() {
         let input = format!("{}\"\\u0024\"{}", "[".repeat(128), "]".repeat(128));
-        assert_eq!(
-            Notebook::parse(input.as_bytes()).err().unwrap(),
-            "JSON nesting limit exceeded"
-        );
+        let error = Notebook::parse(input.as_bytes()).err().unwrap();
+        assert!(error.contains("recursion limit exceeded"), "{error}");
     }
 
     #[test]
